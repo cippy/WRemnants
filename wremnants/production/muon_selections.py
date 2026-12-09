@@ -76,7 +76,7 @@ def select_veto_muons(
     # tightGlobalOrTracker relevant only when useGlobalOrTrackerVeto = True
     df = df.Define(
         "vetoMuonsPre",
-        f"Muon_looseId && std::abs(Muon_dxybs) < {dxybsCut} && Muon_correctedCharge != -99",
+        f"Muon_looseId && abs(Muon_dxybs) < {dxybsCut} && Muon_correctedCharge != -99",
     )
     nHitsSA = common.muonEfficiency_standaloneNumberOfValidHits
     df = df.Define(

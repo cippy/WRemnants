@@ -165,6 +165,14 @@ parser.add_argument(
     action="store_true",
     help="Store additional histograms using polynomial variations for muR and muF (standard binned variations are still produced).",
 )
+parser.add_argument(
+    "--selectMuonMVAID",
+    type=int,
+    default=0,
+    choices=[x for x in range(6)],
+    help="Select muon with Muon_mvaId >= this",
+)
+
 
 args = parser.parse_args()
 
@@ -1094,6 +1102,12 @@ def build_graph(df, dataset):
     df = muon_selections.veto_electrons(df)
     df = muon_selections.apply_met_filters(df)
 
+    # this definition is needed for utility histograms too, do not move inside if scope
+    axis_mvaId = hist.axis.Regular(6, -0.5, 5.5, name="MuonMVAID")
+    df = df.Define("goodMuons_mvaId0", "Muon_mvaId[goodMuons][0]")
+    if args.selectMuonMVAID:
+        df = df.Filter(f"goodMuons_mvaId0 >= {args.selectMuonMVAID}")
+
     if args.makeMCefficiency:
         df = df.Define(
             "GoodTrigObjs",
@@ -1587,6 +1601,7 @@ def build_graph(df, dataset):
                         axis_charge,
                         axis_mt_coarse_fakes,
                         axis_passIso,
+                        axis_mvaId,
                     ],
                     [
                         "goodMuons_genPartFlav0",
@@ -1595,6 +1610,7 @@ def build_graph(df, dataset):
                         "goodMuons_charge0",
                         "transverseMass",
                         "passIso",
+                        "goodMuons_mvaId0",
                         "nominal_weight",
                     ],
                 )
@@ -2267,6 +2283,13 @@ def build_graph(df, dataset):
             [*cols, "goodMuons_angleCosineUt0", "nominal_weight"],
         )
         results.append(nominal_withUtAngleCosine)
+
+        nominal_withMVAID = df.HistoBoost(
+            "nominal_withMVAID",
+            [*axes, axis_mvaId],
+            [*cols, "goodMuons_mvaId0", "nominal_weight"],
+        )
+        results.append(nominal_withMVAID)
 
     if dataset.is_data:
         nominal = df.HistoBoost("nominal", axes, cols)

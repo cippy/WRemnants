@@ -838,151 +838,228 @@ if __name__ == "__main__":
         groups.loadHistsForDatagroups(
             inputHistName, syst="", procsToRead=datasets, applySelection=False
         )
-        histInfo = (
-            groups.getDatagroups()
-        )  # keys are same as returned by groups.getNames()
+        histInfo = groups.groups
         s = hist.tag.Slicer()
         for d in datasets:
             logger.info(f"Running on process {d}")
-            hin = histInfo[d].hists[inputHistName]
-            logger.debug(hin.axes)
-            # ('goodMuons_genPartFlav0', 'eta', 'pt', 'charge', 'mt', 'passIso')
-            # integrate charge and fold eta into abseta
-            hin = hin[{"charge": s[:: hist.sum]}]
-            hAbsetaPt = hh.makeAbsHist(hin, "eta")
-            # integrate eta-pt-charge for now
-            hin = hin[{"pt": s[:: hist.sum], "eta": s[:: hist.sum]}]
-            # make eta into abseta for now
-            # makeAbsEta = True # make an option for this
-            # etaAxisName = "eta"
-            # if makeAbsEta:
-            #    hin = hh.makeAbsHist(hin, "eta")
-            #    etaAxisName = "abseta"
+            hinStart = histInfo[d].hists[inputHistName]
+            hasMVAaxis = False
+            if "MuonMVAID" in hinStart.axes.name:
+                nBinsMuonMVAID = hinStart.axes["MuonMVAID"].size
+                hasMVAaxis = True
+            else:
+                nBinsMuonMVAID = 1
+            maxMuonMVAID = nBinsMuonMVAID - 1
 
-            newMtEdges = [0, 20, 40, 60, 80, 120]
-            nMtBins = len(newMtEdges) - 1
-            hin = hh.rebinHist(hin, "mt", newMtEdges)
-
-            hpass = hin[{"passIso": True}]
-            hfail = hin[{"passIso": False}]
-
-            muonFlavAxisName = "0=unmatched, 1=prompt, 3=light, 4=c, 5=b"
-
-            hFRF = hh.divideHists(hpass, hfail)
-            hrootFRF = narf.hist_to_root(hFRF)
-            minFRF, maxFRF = getMinMaxHisto(hrootFRF, sumError=False)
-            hrootFRF.SetName("fakerateFactor_genPartFlav_mT")
-            hrootFRF.SetTitle(f"min = {round(minFRF, 1)},   max = {round(maxFRF, 1)}")
-
-            drawCorrelationPlot(
-                hrootFRF,
-                muonFlavAxisName,
-                "m_{T} (GeV)",
-                f"Fakerate factor (QCD MC)",
-                hrootFRF.GetName(),
-                plotLabel="ForceTitle",
-                outdir=outdir,
-                smoothPlot=False,
-                drawProfileX=False,
-                scaleToUnitArea=False,
-                draw_both0_noLog1_onlyLog2=1,
-                passCanvas=canvas,
-                nContours=args.nContours,
-                palette=args.palette,
-                invertPalette=args.invertPalette,
-            )
-            # zoomed range
-            drawCorrelationPlot(
-                hrootFRF,
-                muonFlavAxisName,
-                "m_{T} (GeV)",
-                f"Fakerate factor (QCD MC)::{minFRF},2.5",
-                f"{hrootFRF.GetName()}_zoom",
-                plotLabel="ForceTitle",
-                outdir=outdir,
-                smoothPlot=False,
-                drawProfileX=False,
-                scaleToUnitArea=False,
-                draw_both0_noLog1_onlyLog2=1,
-                passCanvas=canvas,
-                nContours=args.nContours,
-                palette=args.palette,
-                invertPalette=args.invertPalette,
-            )
-
-            hrootPass = narf.hist_to_root(hpass)
-            hrootPass.SetName("yields_passIso_genPartFlav_mT")
-            hrootPass.SetTitle(f"Pass isolation")
-
-            hrootFail = narf.hist_to_root(hfail)
-            hrootFail.SetName("yields_failIso_genPartFlav_mT")
-            hrootFail.SetTitle(f"Fail isolation")
-
-            drawCorrelationPlot(
-                hrootPass,
-                muonFlavAxisName,
-                "m_{T} (GeV)",
-                f"Events (QCD MC)",
-                hrootPass.GetName(),
-                plotLabel="ForceTitle",
-                outdir=outdir,
-                smoothPlot=False,
-                drawProfileX=False,
-                scaleToUnitArea=False,
-                draw_both0_noLog1_onlyLog2=0,
-                passCanvas=canvas,
-                nContours=args.nContours,
-                palette=args.palette,
-                invertPalette=args.invertPalette,
-            )
-            drawCorrelationPlot(
-                hrootFail,
-                muonFlavAxisName,
-                "m_{T} (GeV)",
-                f"Events (QCD MC)",
-                hrootFail.GetName(),
-                plotLabel="ForceTitle",
-                outdir=outdir,
-                smoothPlot=False,
-                drawProfileX=False,
-                scaleToUnitArea=False,
-                draw_both0_noLog1_onlyLog2=0,
-                passCanvas=canvas,
-                nContours=args.nContours,
-                palette=args.palette,
-                invertPalette=args.invertPalette,
-            )
-
-            # now plot 1D distribution of events for each iso-mT bin (with binning from ABCD method)
             mtBinSlicesABCD = [
                 s[0 : 1 : hist.sum],
                 s[1 : 2 : hist.sum],
                 s[2 :: hist.sum],
             ]
-            for ips, passIso in enumerate([False, True]):
-                for imt, mtSlice in enumerate(mtBinSlicesABCD):
-                    hin1D = hin[{"passIso": passIso, "mt": mtSlice}]
-                    isoTag = "pass iso" if passIso else "fail iso"
-                    mtTag = (
-                        "m_{T} < 20 GeV"
-                        if imt == 0
-                        else "20 < m_{T} < 40 GeV" if imt == 1 else "m_{T} > 40 GeV"
+            newMtEdges = [0, 20, 40, 60, 80, 120]
+            nMtBins = len(newMtEdges) - 1
+
+            # for efficiency measurement hasMVAaxis = True
+            hpassInclusive = None
+            hfailInclusive = None
+
+            for imva in range(nBinsMuonMVAID):
+
+                # if existing, take one bin of MVA ID
+                if hasMVAaxis:
+                    hin = hinStart[{"MuonMVAID": s[imva :: hist.sum]}]
+                    mvaTag = f", MVA ID >= {imva}"
+                    mvaTitle = f"_MuonMVAID{imva}to{maxMuonMVAID}"
+                else:
+                    mvaTag = ""
+                    mvaTitle = ""
+                    hin = hinStart
+                logger.debug(hinStart.axes)
+                # ('goodMuons_genPartFlav0', 'eta', 'pt', 'charge', 'mt', 'passIso')
+
+                # integrate charge and fold eta into abseta
+                hin = hin[{"charge": s[:: hist.sum]}]
+                hAbsetaPt = hh.makeAbsHist(hin, "eta")
+
+                # integrate eta-pt-charge for now
+                hin = hin[{"pt": s[:: hist.sum], "eta": s[:: hist.sum]}]
+                # make eta into abseta for now
+                # makeAbsEta = True # make an option for this
+                # etaAxisName = "eta"
+                # if makeAbsEta:
+                #    hin = hh.makeAbsHist(hin, "eta")
+                #    etaAxisName = "abseta"
+
+                hin = hh.rebinHist(hin, "mt", newMtEdges)
+
+                hpass = hin[{"passIso": True}]
+                hfail = hin[{"passIso": False}]
+
+                muonFlavAxisName = "0=unmatched, 1=prompt, 3=light, 4=c, 5=b"
+
+                hFRF = hh.divideHists(hpass, hfail)
+                hrootFRF = narf.hist_to_root(hFRF)
+                minFRF, maxFRF = getMinMaxHisto(hrootFRF, sumError=False)
+                hrootFRF.SetName(f"fakerateFactor_genPartFlav_mT{mvaTitle}")
+                hrootFRF.SetTitle(
+                    f"min = {round(minFRF, 1)},   max = {round(maxFRF, 1)}"
+                )
+
+                drawCorrelationPlot(
+                    hrootFRF,
+                    muonFlavAxisName,
+                    "m_{T} (GeV)",
+                    f"Fakerate factor (QCD MC)",
+                    hrootFRF.GetName(),
+                    plotLabel="ForceTitle",
+                    outdir=outdir,
+                    smoothPlot=False,
+                    drawProfileX=False,
+                    scaleToUnitArea=False,
+                    draw_both0_noLog1_onlyLog2=1,
+                    passCanvas=canvas,
+                    nContours=args.nContours,
+                    palette=args.palette,
+                    invertPalette=args.invertPalette,
+                )
+                # zoomed range
+                drawCorrelationPlot(
+                    hrootFRF,
+                    muonFlavAxisName,
+                    "m_{T} (GeV)",
+                    f"Fakerate factor (QCD MC)::{minFRF},2.5",
+                    f"{hrootFRF.GetName()}_zoom",
+                    plotLabel="ForceTitle",
+                    outdir=outdir,
+                    smoothPlot=False,
+                    drawProfileX=False,
+                    scaleToUnitArea=False,
+                    draw_both0_noLog1_onlyLog2=1,
+                    passCanvas=canvas,
+                    nContours=args.nContours,
+                    palette=args.palette,
+                    invertPalette=args.invertPalette,
+                )
+
+                hrootPass = narf.hist_to_root(hpass)
+                hrootPass.SetName(f"yields_passIso_genPartFlav_mT{mvaTitle}")
+                hrootPass.SetTitle(f"Pass isolation{mvaTag}")
+
+                hrootFail = narf.hist_to_root(hfail)
+                hrootFail.SetName(f"yields_failIso_genPartFlav_mT{mvaTitle}")
+                hrootFail.SetTitle(f"Fail isolation{mvaTag}")
+
+                if hasMVAaxis and imva == 0:
+                    hpassInclusive = copy.deepcopy(hrootPass.Clone("hpassInclusive"))
+                    hfailInclusive = copy.deepcopy(hrootFail.Clone("hfailInclusive"))
+
+                drawCorrelationPlot(
+                    hrootPass,
+                    muonFlavAxisName,
+                    "m_{T} (GeV)",
+                    f"Events (QCD MC)",
+                    hrootPass.GetName(),
+                    plotLabel="ForceTitle",
+                    outdir=outdir,
+                    smoothPlot=False,
+                    drawProfileX=False,
+                    scaleToUnitArea=False,
+                    draw_both0_noLog1_onlyLog2=0,
+                    passCanvas=canvas,
+                    nContours=args.nContours,
+                    palette=args.palette,
+                    invertPalette=args.invertPalette,
+                )
+                drawCorrelationPlot(
+                    hrootFail,
+                    muonFlavAxisName,
+                    "m_{T} (GeV)",
+                    f"Events (QCD MC)",
+                    hrootFail.GetName(),
+                    plotLabel="ForceTitle",
+                    outdir=outdir,
+                    smoothPlot=False,
+                    drawProfileX=False,
+                    scaleToUnitArea=False,
+                    draw_both0_noLog1_onlyLog2=0,
+                    passCanvas=canvas,
+                    nContours=args.nContours,
+                    palette=args.palette,
+                    invertPalette=args.invertPalette,
+                )
+
+                if hasMVAaxis and imva:
+                    hEffiPass = copy.deepcopy(
+                        hrootPass.Clone(f"effi_passIso_genPartFlav_mT{mvaTitle}")
                     )
-                    hroot1D = narf.hist_to_root(hin1D)
-                    hroot1D.SetName(f"muonGenPartFlav_iso{ips}_mt{imt}")
-                    hroot1D.SetTitle(f"QCD MC, {isoTag}, {mtTag}")
-                    hroot1D.Scale(1.0 / hroot1D.Integral())
-                    drawTH1(
-                        hroot1D,
+                    hEffiPass.SetTitle(f"Pass isolation{mvaTag}")
+                    hEffiFail = copy.deepcopy(
+                        hrootFail.Clone(f"effi_failIso_genPartFlav_mT{mvaTitle}")
+                    )
+                    hEffiFail.SetTitle(f"Fail isolation{mvaTag}")
+                    hEffiPass.Divide(hpassInclusive)
+                    hEffiFail.Divide(hfailInclusive)
+
+                    drawCorrelationPlot(
+                        hEffiPass,
                         muonFlavAxisName,
-                        "Fraction of events::0,0.75",
-                        hroot1D.GetName(),
-                        outdir,
-                        passCanvas=canvas1D,
-                        plotTitleLatex=hroot1D.GetTitle(),
-                        drawStatBox=False,
-                        histFillColor=ROOT.kGray,
+                        "m_{T} (GeV)",
+                        f"MVA ID efficiency (QCD MC)",
+                        hEffiPass.GetName(),
+                        plotLabel="ForceTitle",
+                        outdir=outdir,
+                        smoothPlot=False,
+                        drawProfileX=False,
+                        scaleToUnitArea=False,
+                        draw_both0_noLog1_onlyLog2=1,
+                        passCanvas=canvas,
+                        nContours=args.nContours,
+                        palette=args.palette,
+                        invertPalette=args.invertPalette,
                     )
+                    drawCorrelationPlot(
+                        hEffiFail,
+                        muonFlavAxisName,
+                        "m_{T} (GeV)",
+                        f"MVA ID efficiency (QCD MC)",
+                        hEffiFail.GetName(),
+                        plotLabel="ForceTitle",
+                        outdir=outdir,
+                        smoothPlot=False,
+                        drawProfileX=False,
+                        scaleToUnitArea=False,
+                        draw_both0_noLog1_onlyLog2=1,
+                        passCanvas=canvas,
+                        nContours=args.nContours,
+                        palette=args.palette,
+                        invertPalette=args.invertPalette,
+                    )
+
+                # now plot 1D distribution of events for each iso-mT bin (with binning from ABCD method)
+                for ips, passIso in enumerate([False, True]):
+                    for imt, mtSlice in enumerate(mtBinSlicesABCD):
+                        hin1D = hin[{"passIso": passIso, "mt": mtSlice}]
+                        isoTag = "pass iso" if passIso else "fail iso"
+                        mtTag = (
+                            "m_{T} < 20 GeV"
+                            if imt == 0
+                            else "20 < m_{T} < 40 GeV" if imt == 1 else "m_{T} > 40 GeV"
+                        )
+                        hroot1D = narf.hist_to_root(hin1D)
+                        hroot1D.SetName(f"muonGenPartFlav_iso{ips}_mt{imt}{mvaTitle}")
+                        hroot1D.SetTitle(f"QCD MC, {isoTag}, {mtTag}{mvaTag}")
+                        hroot1D.Scale(1.0 / hroot1D.Integral())
+                        drawTH1(
+                            hroot1D,
+                            muonFlavAxisName,
+                            "Fraction of events::0,0.75",
+                            hroot1D.GetName(),
+                            outdir,
+                            passCanvas=canvas1D,
+                            plotTitleLatex=hroot1D.GetTitle(),
+                            drawStatBox=False,
+                            histFillColor=ROOT.kGray,
+                        )
 
         copyOutputToEos(outdir, outdir_original, eoscp=args.eoscp)
 

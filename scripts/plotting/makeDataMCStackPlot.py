@@ -218,6 +218,13 @@ parser.add_argument(
     help="Location in (x,y) for additional text, aligned to upper left",
 )
 parser.add_argument(
+    "--addText",
+    nargs="*",
+    type=str,
+    default=[],
+    help="Add these pieces of text to the plot (together with 'prefit' and others)",
+)
+parser.add_argument(
     "--vertLineEdges",
     type=float,
     nargs="*",
@@ -549,6 +556,10 @@ if args.normToData:
     text_pieces.append("Prefit" + " (normalized)")
 else:
     text_pieces.append("Prefit")
+
+if len(args.addText):
+    for text in args.addText:
+        text_pieces.append(text)
 
 if args.channel != "all":
     text_pieces.append(

@@ -55,7 +55,7 @@ class Datagroups(object):
             analysis_script = os.path.basename(self.getScriptCommand().split()[0])
             self.mode = common.analysis_label(analysis_script)
         else:
-            if mode not in common.mode_map.values():
+            if mode not in common.analysis_mode_map.values():
                 raise ValueError(
                     f"Unrecognized mode '{mode}.' Must be one of {set(common.mode_map.values())}"
                 )

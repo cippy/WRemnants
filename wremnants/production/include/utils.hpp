@@ -35,7 +35,7 @@ template <typename T> bool printVar(const T &var) {
   return 1;
 }
 
-float pt_2(float pt1, float phi1, float pt2, float phi2) {
+TVector2 get_two_body_tvector2(float pt1, float phi1, float pt2, float phi2) {
 
   TVector2 p1 = TVector2();
   p1.SetMagPhi(pt1, phi1);
@@ -43,8 +43,19 @@ float pt_2(float pt1, float phi1, float pt2, float phi2) {
   TVector2 sum = TVector2();
   sum.SetMagPhi(pt2, phi2);
   sum = p1 + sum;
+  return sum;
+}
 
+float pt_2(float pt1, float phi1, float pt2, float phi2) {
+
+  const TVector2 sum = get_two_body_tvector2(pt1, phi1, pt2, phi2);
   return sum.Mod();
+}
+
+float phi_2(float pt1, float phi1, float pt2, float phi2) {
+
+  const TVector2 sum = get_two_body_tvector2(pt1, phi1, pt2, phi2);
+  return sum.Phi();
 }
 
 float mt_2(float pt1, float phi1, float pt2, float phi2) {
@@ -73,6 +84,68 @@ float get_mt_wlike(float pt, float phi, float ptOther, float phiOther,
 
   const TVector2 met_wlike = get_met_wlike(ptOther, phiOther, met, phimet);
   return get_mt_wlike(pt, phi, met_wlike);
+}
+
+float get_mt_WandTrack(float wpt, float wphi, float trackpt, float trackphi,
+                       const float mw = 80.362) {
+
+  // neglect track mass (e.g. a pion, potentially a kaon), so for the track it
+  // is E_T = p_T
+  float wenergyT = std::sqrt(wpt * wpt + mw * mw);
+  return std::sqrt(2 * trackpt * (wenergyT - wpt * std::cos(wphi - trackphi)) +
+                   mw * mw);
+}
+
+float get_neutrinoPz_fromWmunu(float ptmu, float etamu, float phimu, float ptnu,
+                               float phinu, const int chooseSign = 0,
+                               const float mw = 80.362) {
+
+  // Define A = 0.5 * (mW**2 - mMu**2) + pTmu*pTmiss*cos(DeltaPhi(mu,nu))
+  // 1) pznu = [A*pzmu +/- Emu * sqrt(A**2 - pTmiss**2 * (Emu**2 - pzmu**2)) ] /
+  // (Emu**2 - pzmu**2) 2) pznu = [A*pzmu +/- Emu * sqrt(A**2 -
+  // (pTmiss*pTmu)**2) ] / (pTmu**2) 3) pznu = [A*sinh(etaMu) +/- cosh(etaMu) *
+  // sqrt(A**2 - (pTmiss*pTmu)**2) ] / pTmu Use approximate formula 3 muon_mass
+  // = 0.105658 in GeV, neglected here
+  double A = 0.5 * mw * mw + ptmu * ptnu * std::cos(phimu - phinu);
+  float A_sinhEtaMu = A * std::sinh(etamu);
+
+  double sqrt_term = A * A - (ptmu * ptnu) * (ptmu * ptnu);
+  if (sqrt_term > 0) {
+    sqrt_term = std::sqrt(sqrt_term);
+  } else {
+    sqrt_term = 0;
+    // std::cout << "WARNING: negative discriminant in
+    // wrem::get_neutrinoPz_fromWmunu(). Setting it to 0" << std::endl;
+    // std::cout << "ptmu = " << ptmu << "   etamu = " << etamu << "   ptnu = "
+    // << ptnu << std::endl; std::cout << "dphi(mu, nu) = " << (phimu - phinu)
+    // << std::endl;
+    return A_sinhEtaMu;
+  }
+
+  double signed_term = std::cosh(etamu) * sqrt_term;
+  float pznu1 = A_sinhEtaMu + signed_term;
+  float pznu2 = A_sinhEtaMu - signed_term;
+  if (chooseSign > 0)
+    return pznu1;
+  else if (chooseSign < 0)
+    return pznu2;
+  else {
+    // choose smaller pznu in absolute value
+    if (std::abs(pznu1) < std::abs(pznu2))
+      return pznu1;
+    else
+      return pznu2;
+  }
+}
+
+double get_mass_from_triplet(float pt1, float eta1, float phi1, float pt2,
+                             float eta2, float phi2, float pt3, float eta3,
+                             float phi3) {
+
+  return std::sqrt(
+      2.0 * (pt1 * pt2 * (std::cosh(eta1 - eta2) - std::cos(phi1 - phi2)) +
+             pt1 * pt3 * (std::cosh(eta1 - eta3) - std::cos(phi1 - phi3)) +
+             pt2 * pt3 * (std::cosh(eta2 - eta3) - std::cos(phi2 - phi3))));
 }
 
 double deltaPhi(float phi1, float phi2) {
