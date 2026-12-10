@@ -108,12 +108,13 @@ jobs:
 
       - name: check C++ Files
         run: |
-          export ROOTINCLUDEPATH=`scripts/ci/run_with_singularity.sh python3 -c 'import sysconfig; print(sysconfig.get_paths()[\"purelib\"])'`/ROOT/include
+          # compiler flags ROOT was built with (C++ standard, ROOT include directory, ...)
+          export ROOTCFLAGS=$(scripts/ci/run_with_singularity.sh root-config --cflags)
           # Find all C++ files and check their syntax in parallel
           find . \( -name '*.c' -o -name '*.cpp' -o -name '*.hpp' -o -name '*.h' \) -not -path '*/narf/*' -not -path '*/rabbit/*' -not -path '*/wremnants-data/* -not -path '*/wums/*'' | \
           xargs -P 16 -I {} bash -c '
             echo "Checking {}"
-            scripts/ci/run_with_singularity.sh clang++ -I./narf/narf/include/ -I./wremnants/include/ -I ${ROOTINCLUDEPATH} -std=c++20 -fsyntax-only "{}" || \
+            scripts/ci/run_with_singularity.sh clang++ -I./narf/narf/include/ -I./wremnants/include/ ${ROOTCFLAGS} -fsyntax-only "{}" || \
             { echo "Syntax error in {}"; exit 1; }
           '
 
@@ -129,6 +130,7 @@ jobs:
       MAX_FILES: ${{steps.export.outputs.MAX_FILES}}
       LUMI_SCALE: ${{steps.export.outputs.LUMI_SCALE}}
       NOMINAL_FAKE_SMOOTHING: ${{steps.export.outputs.NOMINAL_FAKE_SMOOTHING}}
+      JOB_TIMEOUT: ${{steps.export.outputs.JOB_TIMEOUT}}
 
     steps:
       - uses: actions/checkout@v5
@@ -157,6 +159,8 @@ jobs:
           echo "MAX_FILES=-2" >> $GITHUB_ENV
           echo "LUMI_SCALE=1" >> $GITHUB_ENV
           echo "NOMINAL_FAKE_SMOOTHING=full" >> $GITHUB_ENV
+          # the histmakers on the full statistics take longer than the default 6 h job limit
+          echo "JOB_TIMEOUT=720" >> $GITHUB_ENV
 
       - name: setup kerberos
         run: |
@@ -189,11 +193,13 @@ jobs:
           echo "WREMNANTS_OUTDIR=$WREMNANTS_OUTDIR" >> $GITHUB_OUTPUT
           echo "WEB_DIR=$WEB_DIR" >> $GITHUB_OUTPUT
           echo "NOMINAL_FAKE_SMOOTHING=$NOMINAL_FAKE_SMOOTHING" >> $GITHUB_OUTPUT
+          echo "JOB_TIMEOUT=${JOB_TIMEOUT:-360}" >> $GITHUB_OUTPUT
 
   w-analysis:
     # The type of runner that the job will run on
     runs-on: [self-hosted, linux, x64]
     needs: setenv
+    timeout-minutes: ${{ fromJSON(needs.setenv.outputs.JOB_TIMEOUT) }}
 
     # Steps represent a sequence of tasks that will be executed as part of the job
     steps:
@@ -222,6 +228,7 @@ jobs:
     # The type of runner that the job will run on
     runs-on: [self-hosted, linux, x64]
     needs: [setenv, w-analysis]
+    timeout-minutes: ${{ fromJSON(needs.setenv.outputs.JOB_TIMEOUT) }}
 
     # Steps represent a sequence of tasks that will be executed as part of the job
     steps:
@@ -255,7 +262,7 @@ jobs:
         run: >- 
           scripts/ci/run_with_singularity.sh scripts/ci/setup_and_run.sh rabbit_fit.py 
           '$WREMNANTS_OUTDIR/WMass_eta_pt_charge/WMass.hdf5'
-          -t -1 --doImpacts -o '$WREMNANTS_OUTDIR/WMass_eta_pt_charge/'
+          -t -1 --doImpacts --globalImpacts -o '$WREMNANTS_OUTDIR/WMass_eta_pt_charge/'
 
       - name: wmass rabbit impacts
         run: >-
@@ -282,10 +289,69 @@ jobs:
           --showNumbers --pullrange '2.1' --config wremnants/utilities/styles/styles.py --oneSidedImpacts --grouping max 
           -o $WEB_DIR/$PLOT_DIR --otherExtensions pdf png -n 50 --postfix theoryAgnosticNormVar --scaleImpacts 100
 
+  w-abcd-fit:
+    # The type of runner that the job will run on
+    runs-on: [self-hosted, linux, x64]
+    needs: [setenv, w-analysis, w-fit]
+    timeout-minutes: ${{ fromJSON(needs.setenv.outputs.JOB_TIMEOUT) }}
+
+    # Steps represent a sequence of tasks that will be executed as part of the job
+    steps:
+      - env:
+          WREMNANTS_OUTDIR: ${{ needs.setenv.outputs.WREMNANTS_OUTDIR }}
+          WEB_DIR: ${{ needs.setenv.outputs.WEB_DIR }}
+          PLOT_DIR: ${{ needs.setenv.outputs.PLOT_DIR }}
+          LUMI_SCALE: ${{ needs.setenv.outputs.LUMI_SCALE }}
+        run: |
+          echo "WREMNANTS_OUTDIR=${WREMNANTS_OUTDIR}" >> $GITHUB_ENV
+          echo "WEB_DIR=${WEB_DIR}" >> $GITHUB_ENV
+          echo "PLOT_DIR=${PLOT_DIR}" >> $GITHUB_ENV
+          echo "LUMI_SCALE=${LUMI_SCALE}" >> $GITHUB_ENV
+          echo "HIST_FILE=${WREMNANTS_OUTDIR}/${OUTFILE_WMASS}" >> $GITHUB_ENV
+
+      # Checks-out your repository under $GITHUB_WORKSPACE, so your job can access it
+      - uses: actions/checkout@v5
+        with:
+          submodules: 'recursive'
+          lfs: 'true'
+
+      - name: wmass setup lumi scale
+        if: github.event_name == 'pull_request' || github.event.schedule == '30 5 * * 1-5'
+        run: |
+          echo "LUMI_SCALE=120" >> $GITHUB_ENV
+
+      - name: wmass abcd smoothing params
+        run: >-
+          scripts/ci/run_with_singularity.sh scripts/ci/setup_and_run_python.sh scripts/rabbit/regen_smoothing_params.py
+          -i $HIST_FILE --lumiScale $LUMI_SCALE -o ${WREMNANTS_OUTDIR}/simultaneousABCD
+
+      - name: wmass abcd rabbit setup
+        run: >-
+          scripts/ci/run_with_singularity.sh scripts/ci/setup_and_run_python.sh scripts/rabbit/setupRabbit.py -i $HIST_FILE
+          --lumiScale $LUMI_SCALE -o ${WREMNANTS_OUTDIR}/simultaneousABCD --fitvar eta-pt-charge-relIso-mt --fakeEstimation none
+
+      - name: wmass abcd rabbit fit
+        run: >-
+          scripts/ci/run_with_singularity.sh scripts/ci/setup_and_run.sh rabbit_fit.py
+          '$WREMNANTS_OUTDIR/simultaneousABCD/WMass_eta_pt_charge_relIso_mt/WMass.hdf5'
+          --paramModel SmoothExtendedABCDIsoMT 'params:$WREMNANTS_OUTDIR/simultaneousABCD/params.hdf5' Fake ch0
+          -t -1 --doImpacts --globalImpacts -o '$WREMNANTS_OUTDIR/simultaneousABCD/WMass_eta_pt_charge_relIso_mt/'
+
+      - name: wmass abcd impacts comparison
+        run: >-
+          scripts/ci/run_with_singularity.sh scripts/ci/setup_and_run.sh rabbit_plot_pulls_and_impacts.py
+          ${WREMNANTS_OUTDIR}/simultaneousABCD/WMass_eta_pt_charge_relIso_mt/fitresults.hdf5
+          -r ${WREMNANTS_OUTDIR}/WMass_eta_pt_charge/fitresults.hdf5
+          --name simultaneousABCD --refName nominal --impactType global
+          --showNumbers --oneSidedImpacts --grouping max --config wremnants/utilities/styles/styles.py
+          -o $WEB_DIR/$PLOT_DIR --otherExtensions pdf png -n 50 --postfix simultaneousABCD --scaleImpacts 100
+          --title CMS --subtitle Preliminary
+
   w-bsm:
     # The type of runner that the job will run on
     runs-on: [self-hosted, linux, x64]
     needs: [setenv, w-analysis]
+    timeout-minutes: ${{ fromJSON(needs.setenv.outputs.JOB_TIMEOUT) }}
 
     # Steps represent a sequence of tasks that will be executed as part of the job
     steps:
@@ -323,7 +389,7 @@ jobs:
           scripts/ci/run_with_singularity.sh scripts/ci/setup_and_run.sh rabbit_fit.py 
           $WREMNANTS_OUTDIR/WMass_eta_pt_charge_bsm/WMass.hdf5 -o $WREMNANTS_OUTDIR/WMass_eta_pt_charge_bsm/ 
           -t -1 --doImpacts --globalImpacts --saveHists --computeHistErrors --saveHistsPerProcess --computeVariations --computeHistImpacts
-          --allowNegativePOI --binByBinStatMode full -m Difference Wmunu_BSM_masked Wmunu_masked
+          --allowNegativeParam --binByBinStatMode full -m Difference Wmunu_BSM_masked Wmunu_masked
           -m Project ch0 pt -m Project ch0 eta -m Normalize ch0 pt 
 
       - name: bsm rabbit limits
@@ -341,7 +407,7 @@ jobs:
 
       # - name: bsm plot parameter correlations
       #   run: >- 
-      #     scripts/ci/run_with_singularity.sh scripts/ci/setup_and_run.sh rabbit_plot_hists_cov.py '$WREMNANTS_OUTDIR/WMass_eta_pt_charge_bsm/fitresults.hdf5' 
+      #     scripts/ci/run_with_singularity.sh scripts/ci/setup_and_run.sh rabbit_plot_cov.py '$WREMNANTS_OUTDIR/WMass_eta_pt_charge_bsm/fitresults.hdf5' 
       #     -o $WEB_DIR/$PLOT_DIR/BSM --params 'WtoNMuMass50' massShiftW100MeV
       #     --title CMS --subtitle Preliminary --titlePos 0 --config 'wremnants/utilities/styles/styles.py' --correlation --showNumbers
 
@@ -360,6 +426,7 @@ jobs:
     # The type of runner that the job will run on
     runs-on: [self-hosted, linux, x64]
     needs: [setenv, w-analysis]
+    timeout-minutes: ${{ fromJSON(needs.setenv.outputs.JOB_TIMEOUT) }}
 
     # Steps represent a sequence of tasks that will be executed as part of the job
     steps:
@@ -420,6 +487,7 @@ jobs:
     # The type of runner that the job will run on
     runs-on: [self-hosted, linux, x64]
     needs: [setenv, w-analysis]
+    timeout-minutes: ${{ fromJSON(needs.setenv.outputs.JOB_TIMEOUT) }}
 
     # Steps represent a sequence of tasks that will be executed as part of the job
     steps:
@@ -475,14 +543,14 @@ jobs:
 
       - name: plot xsec covariance
         run: >-
-          scripts/ci/run_with_singularity.sh scripts/ci/setup_and_run.sh rabbit_plot_hists_cov.py 
+          scripts/ci/run_with_singularity.sh scripts/ci/setup_and_run.sh rabbit_plot_cov.py 
           $WREMNANTS_OUTDIR/WMass_eta_pt_charge_poiAsNoi/fitresults.hdf5
           -o $WEB_DIR/$PLOT_DIR/unfolding_mw --title CMS --subtitle Preliminary --postfix poiAsNoi
           -m Project ch0_masked ptGen -m Project ch0_masked absEtaGen --config wremnants/utilities/styles/styles.py
       
       - name: plot xsec corrrelation
         run: >-
-          scripts/ci/run_with_singularity.sh scripts/ci/setup_and_run.sh rabbit_plot_hists_cov.py 
+          scripts/ci/run_with_singularity.sh scripts/ci/setup_and_run.sh rabbit_plot_cov.py 
           $WREMNANTS_OUTDIR/WMass_eta_pt_charge_poiAsNoi/fitresults.hdf5
           -o $WEB_DIR/$PLOT_DIR/unfolding_mw --title CMS --subtitle Preliminary  --postfix poiAsNoi
           -m Project ch0_masked ptGen -m Project ch0_masked absEtaGen --config wremnants/utilities/styles/styles.py --correlation
@@ -512,6 +580,7 @@ jobs:
     # The type of runner that the job will run on
     runs-on: [self-hosted, linux, x64]
     needs: setenv
+    timeout-minutes: ${{ fromJSON(needs.setenv.outputs.JOB_TIMEOUT) }}
 
     # Steps represent a sequence of tasks that will be executed as part of the job
     steps:    
@@ -615,6 +684,7 @@ jobs:
     # The type of runner that the job will run on
     runs-on: [self-hosted, linux, x64]
     needs: setenv
+    timeout-minutes: ${{ fromJSON(needs.setenv.outputs.JOB_TIMEOUT) }}
 
     # Steps represent a sequence of tasks that will be executed as part of the job
     steps:    
@@ -679,6 +749,7 @@ jobs:
   lowpu-combined-unfolding:
     runs-on: [self-hosted, linux, x64]
     needs: [setenv, lowpu-w, lowpu-z]
+    timeout-minutes: ${{ fromJSON(needs.setenv.outputs.JOB_TIMEOUT) }}
     steps:
       - env:
           WREMNANTS_OUTDIR: ${{ needs.setenv.outputs.WREMNANTS_OUTDIR }}
@@ -730,6 +801,7 @@ jobs:
     # The type of runner that the job will run on
     runs-on: [self-hosted, linux, x64]
     needs: setenv
+    timeout-minutes: ${{ fromJSON(needs.setenv.outputs.JOB_TIMEOUT) }}
 
     # Steps represent a sequence of tasks that will be executed as part of the job
     steps:
@@ -763,7 +835,7 @@ jobs:
       - name: wlike rabbit setup
         run: >-
           scripts/ci/run_with_singularity.sh scripts/ci/setup_and_run_python.sh scripts/rabbit/setupRabbit.py 
-          -i $HIST_FILE --lumiScale $LUMI_SCALE -o $WREMNANTS_OUTDIR --pseudoData uncorr
+          -i $HIST_FILE --lumiScale $LUMI_SCALE -o $WREMNANTS_OUTDIR --pseudoData uncorr --pdfUncFromWeights
 
       - name: wlike rabbit fit asimov
         run: >- 
@@ -803,6 +875,7 @@ jobs:
   wlike-plotting:
     runs-on: [self-hosted, linux, x64]
     needs: [setenv, wlike]
+    timeout-minutes: ${{ fromJSON(needs.setenv.outputs.JOB_TIMEOUT) }}
 
     steps:
       - env:
@@ -839,6 +912,7 @@ jobs:
     # The type of runner that the job will run on
     runs-on: [self-hosted, linux, x64]
     needs: setenv
+    timeout-minutes: ${{ fromJSON(needs.setenv.outputs.JOB_TIMEOUT) }}
 
     # Steps represent a sequence of tasks that will be executed as part of the job
     steps:
@@ -908,6 +982,7 @@ jobs:
   alphas-z-histmaker:
     runs-on: [self-hosted, linux, x64]
     needs: setenv
+    timeout-minutes: ${{ fromJSON(needs.setenv.outputs.JOB_TIMEOUT) }}
     steps:
       - env:
           WREMNANTS_OUTDIR: ${{ needs.setenv.outputs.WREMNANTS_OUTDIR }}
@@ -949,6 +1024,7 @@ jobs:
   alphas-z-reco:
     runs-on: [self-hosted, linux, x64]
     needs: [setenv, alphas-z-histmaker]
+    timeout-minutes: ${{ fromJSON(needs.setenv.outputs.JOB_TIMEOUT) }}
     strategy:
       fail-fast: false
       matrix:
@@ -997,8 +1073,7 @@ jobs:
           mkdir -p $ALPHAS_OUTDIR
           scripts/ci/run_with_singularity.sh scripts/ci/setup_and_run_python.sh scripts/rabbit/setupRabbit.py \
             -i $ALPHAS_HIST_FILE --fitvar "$ALPHAS_FITVAR" --lumiScale $LUMI_SCALE --realData \
-            -o $ALPHAS_OUTDIR --noi alphaS --npUnc LatticeEigvars --pdfUncFromCorr \
-            --axlim ptll 0j 44j
+            -o $ALPHAS_OUTDIR --noi alphaS --npUnc LatticeEigvars --axlim ptll 0j 44j
 
       - name: alphaS Z reco fit (${{ matrix.mode }})
         run: >-
@@ -1021,6 +1096,7 @@ jobs:
     # The type of runner that the job will run on
     runs-on: [self-hosted, linux, x64]
     needs: setenv
+    timeout-minutes: ${{ fromJSON(needs.setenv.outputs.JOB_TIMEOUT) }}
 
     # Steps represent a sequence of tasks that will be executed as part of the job
     steps:
@@ -1099,14 +1175,14 @@ jobs:
 
       - name: plot xsec covariance
         run: >-
-          scripts/ci/run_with_singularity.sh scripts/ci/setup_and_run.sh rabbit_plot_hists_cov.py
+          scripts/ci/run_with_singularity.sh scripts/ci/setup_and_run.sh rabbit_plot_cov.py
           $WREMNANTS_OUTDIR/ZMassDilepton_ptll_yll_poiAsNoi/fitresults.hdf5
           -o $WEB_DIR/$PLOT_DIR/unfolding_dilepton --title CMS --subtitle Preliminary --postfix poiAsNoi
           -m Project ch0_masked ptVGen -m Project ch0_masked absYVGen --config wremnants/utilities/styles/styles.py
 
       - name: plot xsec corrrelation
         run: >-
-          scripts/ci/run_with_singularity.sh scripts/ci/setup_and_run.sh rabbit_plot_hists_cov.py
+          scripts/ci/run_with_singularity.sh scripts/ci/setup_and_run.sh rabbit_plot_cov.py
           $WREMNANTS_OUTDIR/ZMassDilepton_ptll_yll_poiAsNoi/fitresults.hdf5
           -o $WEB_DIR/$PLOT_DIR/unfolding_dilepton --title CMS --subtitle Preliminary --postfix poiAsNoi
           -m Project ch0_masked ptVGen -m Project ch0_masked absYVGen --config wremnants/utilities/styles/styles.py --correlation
@@ -1136,6 +1212,7 @@ jobs:
     # The type of runner that the job will run on
     runs-on: [self-hosted, linux, x64]
     needs: setenv
+    timeout-minutes: ${{ fromJSON(needs.setenv.outputs.JOB_TIMEOUT) }}
 
     # Steps represent a sequence of tasks that will be executed as part of the job
     steps:
@@ -1187,7 +1264,7 @@ jobs:
       - name: unfolding plot pulls 
         run: >-
           scripts/ci/run_with_singularity.sh scripts/ci/setup_and_run.sh rabbit_plot_pulls_and_impacts.py 
-          $WREMNANTS_OUTDIR/ZMassDilepton_ptll_yll_unfolding/fitresults.hdf5 -m ungrouped --sortDescending -s constraint --debug --noImpacts
+          $WREMNANTS_OUTDIR/ZMassDilepton_ptll_yll_unfolding/fitresults.hdf5 -m ungrouped --sortDescending -s constraint --debug --impactType none
           -o $WEB_DIR/$PLOT_DIR/unfolding_dilepton --postfix unfolding -n 50 --otherExtensions png pdf
 
       - name: plot xsec
@@ -1206,14 +1283,14 @@ jobs:
 
       - name: plot xsec covariance
         run: >-
-          scripts/ci/run_with_singularity.sh scripts/ci/setup_and_run.sh rabbit_plot_hists_cov.py 
+          scripts/ci/run_with_singularity.sh scripts/ci/setup_and_run.sh rabbit_plot_cov.py 
           $WREMNANTS_OUTDIR/ZMassDilepton_ptll_yll_unfolding/fitresults.hdf5
           -o $WEB_DIR/$PLOT_DIR/unfolding_dilepton --postfix unfolding --title CMS --subtitle Preliminary
           -m Project ch0_masked ptVGen -m Project ch0_masked absYVGen --config wremnants/utilities/styles/styles.py
       
       - name: plot xsec corrrelation
         run: >-
-          scripts/ci/run_with_singularity.sh scripts/ci/setup_and_run.sh rabbit_plot_hists_cov.py 
+          scripts/ci/run_with_singularity.sh scripts/ci/setup_and_run.sh rabbit_plot_cov.py 
           $WREMNANTS_OUTDIR/ZMassDilepton_ptll_yll_unfolding/fitresults.hdf5
           -o $WEB_DIR/$PLOT_DIR/unfolding_dilepton --postfix unfolding --title CMS --subtitle Preliminary 
           -m Project ch0_masked ptVGen -m Project ch0_masked absYVGen --config wremnants/utilities/styles/styles.py --correlation
@@ -1244,6 +1321,7 @@ jobs:
     # The type of runner that the job will run on
     runs-on: [self-hosted, linux, x64]
     needs: [setenv, dilepton, wlike]
+    timeout-minutes: ${{ fromJSON(needs.setenv.outputs.JOB_TIMEOUT) }}
 
     # Steps represent a sequence of tasks that will be executed as part of the job
     steps:
@@ -1306,7 +1384,8 @@ jobs:
         run: >-
           scripts/ci/run_with_singularity.sh scripts/ci/setup_and_run.sh rabbit_fit.py 
           $WREMNANTS_OUTDIR/ZMassDilepton_ptll/ZMassDilepton.hdf5 --saveHists --saveHistsPerProcess --computeHistErrors 
-          --externalPostfit $WREMNANTS_OUTDIR/ZMassWLike_eta_pt_charge/fitresults_uncorr.hdf5 --externalPostfitResult uncorr --noPostfitProfileBB
+          --externalPostfit $WREMNANTS_OUTDIR/ZMassWLike_eta_pt_charge/fitresults_uncorr.hdf5 
+          --externalPostfitResult uncorr --noPostfitProfileBB --noFit
           -o $WREMNANTS_OUTDIR/ZMassDilepton_ptll/ --postfix from_ZMassWLike_eta_pt_charge --pseudoData uncorr
 
       - name: dilepton ptll from wlike postfit
@@ -1319,6 +1398,7 @@ jobs:
     # The type of runner that the job will run on
     runs-on: [self-hosted, linux, x64]
     needs: setenv
+    timeout-minutes: ${{ fromJSON(needs.setenv.outputs.JOB_TIMEOUT) }}
 
     # Steps represent a sequence of tasks that will be executed as part of the job
     steps:
@@ -1420,7 +1500,7 @@ jobs:
   #           --fitvar "ptll-yll-cosThetaStarll_quantile-phiStarll_quantile" "eta-pt-charge" \
   #           --lumiScale $LUMI_SCALE $LUMI_SCALE \
   #           -o $ALPHAS_OUTDIR --noi alphaS wmass --postfix reco \
-  #           --npUnc LatticeEigvars --pdfUncFromCorr
+  #           --npUnc LatticeEigvars
 
   #     - name: alphaS WZ reco fit
   #       run: >-
@@ -1443,6 +1523,7 @@ jobs:
   alphas-z-unfolding:
     runs-on: [self-hosted, linux, x64]
     needs: [setenv, alphas-z-histmaker]
+    timeout-minutes: ${{ fromJSON(needs.setenv.outputs.JOB_TIMEOUT) }}
     steps:
       - env:
           WREMNANTS_OUTDIR: ${{ needs.setenv.outputs.WREMNANTS_OUTDIR }}
@@ -1469,7 +1550,7 @@ jobs:
             --genAxes "ptVGen-absYVGen-helicitySig" \
             --scaleNormXsecHistYields "0.05" --allowNegativeExpectation \
             --realData --systematicType normal --postfix unfolding \
-            --npUnc LatticeEigvars --pdfUncFromCorr \
+            --npUnc LatticeEigvars \
             --rebin 2 2 # this is for CI only! needed for max_files=100
 
       - name: alphaS Z unfolding fit
@@ -1487,6 +1568,7 @@ jobs:
   alphas-z-gen-fit:
     runs-on: [self-hosted, linux, x64]
     needs: [setenv, alphas-z-histmaker, alphas-z-unfolding]
+    timeout-minutes: ${{ fromJSON(needs.setenv.outputs.JOB_TIMEOUT) }}
     steps:
       - env:
           WREMNANTS_OUTDIR: ${{ needs.setenv.outputs.WREMNANTS_OUTDIR }}
@@ -1551,14 +1633,14 @@ jobs:
 
       - name: alphaS z gen-fit xsec covariance
         run: >-
-          scripts/ci/run_with_singularity.sh scripts/ci/setup_and_run.sh rabbit_plot_hists_cov.py
+          scripts/ci/run_with_singularity.sh scripts/ci/setup_and_run.sh rabbit_plot_cov.py
           $ALPHAS_Z_GENFIT
           -o $ALPHAS_PLOT_DIR --postfix z_genfit --title CMS --subtitle Preliminary
           -m Project chSigmaUL ptVGen -m Project chSigmaUL absYVGen --config wremnants/utilities/styles/styles.py
 
       - name: alphaS z gen-fit xsec corrrelation
         run: >-
-          scripts/ci/run_with_singularity.sh scripts/ci/setup_and_run.sh rabbit_plot_hists_cov.py
+          scripts/ci/run_with_singularity.sh scripts/ci/setup_and_run.sh rabbit_plot_cov.py
           $ALPHAS_Z_GENFIT
           -o $ALPHAS_PLOT_DIR --postfix z_genfit --title CMS --subtitle Preliminary
           -m Project chSigmaUL ptVGen -m Project chSigmaUL absYVGen --config wremnants/utilities/styles/styles.py --correlation
@@ -1573,6 +1655,7 @@ jobs:
   combined-fit:
     runs-on: [self-hosted, linux, x64]
     needs: [setenv, w-fit, dilepton]
+    timeout-minutes: ${{ fromJSON(needs.setenv.outputs.JOB_TIMEOUT) }}
     steps:
       - env:
           WREMNANTS_OUTDIR: ${{ needs.setenv.outputs.WREMNANTS_OUTDIR }}
@@ -1613,13 +1696,23 @@ jobs:
 
   copy-clean:
     runs-on: [self-hosted, linux, x64]
-    needs: [setenv, w-analysis, w-fit, w-plotting, w-bsm, lowpu-w, lowpu-z, lowpu-combined-unfolding, wlike, wlike-plotting, dilepton-mll, alphas-z-histmaker, alphas-z-reco, dilepton, dilepton-unfolding, dilepton-plotting, gen, alphas-z-unfolding, alphas-z-gen-fit, combined-fit]
+    needs: [setenv, w-analysis, w-fit, w-abcd-fit, w-plotting, w-bsm, lowpu-w, lowpu-z, lowpu-combined-unfolding, wlike, wlike-plotting, dilepton-mll, alphas-z-histmaker, alphas-z-reco, dilepton, dilepton-unfolding, dilepton-plotting, gen, alphas-z-unfolding, alphas-z-gen-fit, combined-fit]
+    timeout-minutes: ${{ fromJSON(needs.setenv.outputs.JOB_TIMEOUT) }}
     if: always()
     steps:
       - env:
           WREMNANTS_OUTDIR: ${{ needs.setenv.outputs.WREMNANTS_OUTDIR }}
         run: |
           echo "WREMNANTS_OUTDIR=${WREMNANTS_OUTDIR}" >> $GITHUB_ENV
+
+      - name: setup kerberos
+        # copy-clean uploads to EOS from the bare runner, so it needs its own
+        # credential: the runner's ambient ccache is not ours to rely on
+        run: |
+          mkdir -p /run/user/$UID/krb5ccdir
+          KRB5CCNAME=DIR:/run/user/$UID/krb5ccdir kinit -kt ~/private/.keytab cmsmwbot@CERN.CH
+          KRB5CCNAME=DIR:/run/user/$UID/krb5ccdir klist
+          echo "KRB5CCNAME=DIR:/run/user/$UID/krb5ccdir" >> $GITHUB_ENV
 
       - name: copy clean plots
         run: |

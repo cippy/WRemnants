@@ -2,6 +2,8 @@ import copy
 import pprint
 import re
 
+import numpy as np
+
 from rabbit.tensorwriter import TensorWriter
 from wremnants.postprocessing.theory_variation_labels import (
     BC_QUARK_MASS_VARIATIONS,
@@ -36,14 +38,17 @@ def _select_baseline_variation(h, axis_name="vars", nominal_entry="pdf0"):
             f"Expected axis '{axis_name}' in theory histogram, found axes {h.axes.name}"
         )
 
-    try:
-        return h[{axis_name: nominal_entry}]
-    except Exception as exc:
-        available_entries = list(h.axes[axis_name])
-        raise KeyError(
-            f"Expected nominal entry '{nominal_entry}' in axis '{axis_name}', "
-            f"found entries {available_entries}"
-        ) from exc
+    for entry in [nominal_entry, "central"]:
+        try:
+            return h[{axis_name: entry}]
+        except KeyError:
+            continue
+
+    available_entries = list(h.axes[axis_name])
+    raise KeyError(
+        f"Expected nominal entry '{nominal_entry}' or 'central' in axis '{axis_name}', "
+        f"found entries {available_entries}"
+    )
 
 
 class SigmaULTheoryFitWriter(TensorWriter):
@@ -83,16 +88,18 @@ class SigmaULTheoryFitWriter(TensorWriter):
         return True
 
     def set_reference(self, channel, h, lumi=1.0, scale=1.0, postOp=None):
+        ptV_name = self.get_ptV_axis_name(h)
+        absYV_name = self.get_absYV_axis_name(h)
         self.ref[channel] = {
             "h": h,
             "lumi": lumi,
             "scale": scale,
             "postOp": postOp,
-            "ptV_name": self.get_ptV_axis_name(h),
-            "absYV_name": self.get_absYV_axis_name(h),
+            "ptV_name": ptV_name,
+            "absYV_name": absYV_name,
             "chargeV_name": self.get_charge_axis_name(h),
-            "ptV_bins": h.axes[self.get_ptV_axis_name(h)].edges,
-            "absYV_bins": h.axes[self.get_absYV_axis_name(h)].edges,
+            "ptV_bins": h.axes[ptV_name].edges,
+            "absYV_bins": h.axes[absYV_name].edges,
         }
         self.logger.debug("Initialized channel %s with parameters", channel)
         self.logger.debug(pprint.pformat(self.ref[channel]))
@@ -254,6 +261,13 @@ class SigmaULTheoryFitWriter(TensorWriter):
             normalize=normalize,
             apply_postOp=apply_postOp,
         )
+        if h.variances() is None and kwargs.get("variances") is None:
+            # A Double-storage prediction (every cache-derived `_adcorr*` correction)
+            # carries no statistical uncertainty: write zero sumw2 rather than letting
+            # rabbit's writer turn the missing variances into a NaN.
+            kwargs["variances"] = np.zeros_like(
+                h.values(flow=self.channels[channel]["flow"])
+            )
         super().add_process(h, name, channel, **kwargs)
         self.ref[channel][name] = h
 
@@ -289,6 +303,13 @@ class SigmaULTheoryFitWriter(TensorWriter):
             h = hh.rebinHist(
                 h, self.ref[channel]["absYV_name"], self.ref[channel]["absYV_bins"]
             )
+        # Match the |Y| underflow convention of the data channel, so every template has
+        # the data's shape with flow: a cache-derived correction's absY axis carries an
+        # underflow bin that the unfolded data axis does not (it is empty for an |Y|).
+        absY_name = self.ref[channel]["absYV_name"]
+        ref_under = self.ref[channel]["h"].axes[absY_name].traits.underflow
+        if h.axes[absY_name].traits.underflow != ref_under:
+            h = hh.setFlow(h, absY_name, under=ref_under)
         if normalize:
             h *= self.ref[channel]["lumi"] * self.ref[channel]["scale"]
 
@@ -310,13 +331,13 @@ class SigmaULTheoryFitWriter(TensorWriter):
         for name in ["ptVgen", "ptVGen", "qT"]:
             if name in h.axes.name:
                 return name
-        self.logger.debug("Did not find pT axis. Available axes: %s", h.axes.name)
+        raise ValueError(f"Did not find pT axis. Available axes: {list(h.axes.name)}")
 
     def get_absYV_axis_name(self, h):
         for name in ["absYVgen", "absYVGen", "absY"]:
             if name in h.axes.name:
                 return name
-        self.logger.debug("Did not find absY axis. Available axes: %s", h.axes.name)
+        raise ValueError(f"Did not find absY axis. Available axes: {list(h.axes.name)}")
 
     def get_charge_axis_name(self, h):
         for name in ["chargeVgen", "charge", "qGen"]:
@@ -350,8 +371,16 @@ class SigmaULTheoryFitWriter(TensorWriter):
         return h
 
     def load_sigmaul_data(
-        self, pseudodataGenerator, infile, fitresultMapping, channelSigmaUL
+        self,
+        pseudodataGenerator,
+        infile,
+        fitresultMapping,
+        channelSigmaUL,
+        infile_result=None,
     ):
+        # infile_result: which result of the unfolding fit to read. None reads the fit to
+        # data ('results') and falls back to 'results_asimov' when only Asimov was fitted
+        # (rabbit.io_tools.get_fitresult); 'asimov' forces the Asimov result.
         if pseudodataGenerator:
             corrfile = f"{common.data_dir}/TheoryCorrections/{pseudodataGenerator}_CorrZ.pkl.lz4"
             self.logger.info("Loading sigmaUL pseudodata from %s", corrfile)
@@ -365,12 +394,24 @@ class SigmaULTheoryFitWriter(TensorWriter):
             self.add_channel(h_data.axes, self.sigmaul_channel)
             self.add_data(h_data, self.sigmaul_channel)
             self.set_reference(self.sigmaul_channel, h_data)
+            if infile:
+                import rabbit.io_tools
+
+                self.logger.info("Loading unfolding covariance from %s", infile)
+                fitresult, meta = rabbit.io_tools.get_fitresult(
+                    infile, result=infile_result, meta=True
+                )
+                h_data_cov = fitresult["mappings"][fitresultMapping][
+                    "hist_postfit_inclusive_cov"
+                ].get()
+                self.add_data_covariance(h_data_cov)
+                return meta
             return None
 
         import rabbit.io_tools
 
         fitresult, meta = rabbit.io_tools.get_fitresult(
-            infile, result="asimov", meta=True
+            infile, result=infile_result, meta=True
         )
         self.logger.debug(
             "Available models in fit result: %s", list(fitresult["mappings"].keys())
@@ -410,6 +451,11 @@ class SigmaULTheoryFitWriter(TensorWriter):
 
     def add_alphas_variation(self):
         self.logger.info("Adding alphaS variation")
+        if not self._keep_systematic("pdfAlphaS"):
+            # excluded (e.g. alpha_s is a ParamModel parameter): the _pdfas
+            # sidecar is not needed, and a prediction need not have one
+            self.logger.info("pdfAlphaS excluded, not loading the alphaS variation")
+            return
         symmetrize = "average" if "alphaS" in self.nois else "quadratic"
         alphas_var_name = _pdfas_generator_name(self.predGenerator)
         alphas_vars = theory_corrections.load_corr_helpers(
@@ -490,8 +536,14 @@ class SigmaULTheoryFitWriter(TensorWriter):
         else:
             corr_np_uncs = STANDARD_CORRELATED_NP_UNCERTAINTIES
             gamma_np_uncs = STANDARD_GAMMA_NP_UNCERTAINTIES
+        print(corr_np_uncs, gamma_np_uncs)
 
+        # Nuisances filtered out are skipped BEFORE their vars entries are looked up: a
+        # prediction need not carry the variations a fit does not use (a cache-derived
+        # `_adcorr*` nominal has no lattice eigvars or renorm-scale envelope).
         for up_var, down_var, nuisance_name in corr_np_uncs:
+            if not self._keep_systematic(nuisance_name):
+                continue
             self.add_systematic(
                 [nominal[{"vars": up_var}], nominal[{"vars": down_var}]],
                 nuisance_name,
@@ -502,6 +554,8 @@ class SigmaULTheoryFitWriter(TensorWriter):
             )
 
         for up_var, down_var, nuisance_name in gamma_np_uncs:
+            if not self._keep_systematic(nuisance_name):
+                continue
             self.add_systematic(
                 [nominal[{"vars": up_var}], nominal[{"vars": down_var}]],
                 nuisance_name,
@@ -512,6 +566,8 @@ class SigmaULTheoryFitWriter(TensorWriter):
             )
 
         for up_var, down_var in TNP_UNCERTAINTIES:
+            if not self._keep_systematic(f"resumTNP_{down_var.split('-')[0]}"):
+                continue
             self.add_systematic(
                 [nominal[{"vars": up_var}], nominal[{"vars": down_var}]],
                 f"resumTNP_{down_var.split('-')[0]}",
@@ -522,6 +578,8 @@ class SigmaULTheoryFitWriter(TensorWriter):
             )
 
         for up_var, down_var, nuisance_name in TRANSITION_FO_UNCERTAINTIES:
+            if not self._keep_systematic(nuisance_name):
+                continue
             self.add_systematic(
                 [nominal[{"vars": up_var}], nominal[{"vars": down_var}]],
                 nuisance_name,
@@ -551,6 +609,18 @@ class SigmaULTheoryFitWriter(TensorWriter):
             scale = pdfInfo.get("inflation_factor_alphaS", 1)
             scale = pdfInfo.get("scale", 1) * scale
         self.logger.debug(f"Using scale {scale}.")
+
+        n_eig = (pdfInfo["entries"] - 1) // 2
+        if pdfName != "pdfHERAPDF20" and not any(
+            self._keep_systematic(f"pdf{k}{self.pdf.upper()}")
+            for k in range(1, n_eig + 1)
+        ):
+            # every eigenvector excluded (e.g. they are ParamModel parameters): the
+            # _pdfvars sidecar is not needed, and a prediction need not have one
+            self.logger.info(
+                "All PDF eigenvectors excluded, not loading the PDF variations"
+            )
+            return
 
         pdf_var_key_ext = None
         if pdfName == "pdfHERAPDF20" and self._keep_systematic("HERAPDF20EXT"):
@@ -594,6 +664,7 @@ class SigmaULTheoryFitWriter(TensorWriter):
                     f"pdf{int((ivar + 1) / 2)}{ext_suffix}",
                     self.process_name,
                     self.sigmaul_channel,
+                    # symmetrize=None,
                     symmetrize="quadratic",
                     kfactor=scale,
                     groups=pdf_groups,
@@ -607,7 +678,6 @@ class SigmaULTheoryFitWriter(TensorWriter):
                     f"pdf{n_asym_pairs + j + 1}{ext_suffix}",
                     self.process_name,
                     self.sigmaul_channel,
-                    symmetrize="quadratic",
                     kfactor=scale,
                     mirror=True,
                     groups=pdf_groups,

@@ -396,6 +396,7 @@ def get_unfolding_dilepton_axes(
     add_out_of_acceptance_axis=False,
     flow_y=False,
     rebin_pt=None,
+    edges_override=None,
 ):
     """
     construct axes, columns, and selections for differential Z dilepton measurement from correponding reco edges. Currently supported: pT(Z), |yZ|
@@ -404,7 +405,10 @@ def get_unfolding_dilepton_axes(
     reco_edges (dict of lists): the key is the corresponding reco axis name and the values the edges
     gen_level (str): generator level definition (e.g. `prefsr`, `postfsr`)
     add_out_of_acceptance_axis (boolean): To add a boolean axis for the use of out of acceptance contribution
+    edges_override (dict of lists, optional): explicit edges for the named gen axes
+        (e.g. {"ptVGen": [...]}) instead of the ones derived from `reco_edges`
     """
+    edges_override = edges_override or {}
 
     axes = []
     cols = []
@@ -419,9 +423,12 @@ def get_unfolding_dilepton_axes(
         cols.append(f"{gen_level}V_{var}")
 
         if v == "ptVGen":
-            edges = reco_edges["ptll"]
-            if rebin_pt is not None:
-                edges = rebin_pt(edges)
+            if v in edges_override:
+                edges = np.asarray(edges_override[v], dtype=float)
+            else:
+                edges = reco_edges["ptll"]
+                if rebin_pt is not None:
+                    edges = rebin_pt(edges)
 
             axes.append(
                 hist.axis.Variable(
@@ -429,25 +436,31 @@ def get_unfolding_dilepton_axes(
                 ),
             )
         elif v == "absYVGen":
-            # 1 absYVGen for 2 yll bins (negative and positive)
-            edges = reco_edges["yll"]
-            if edges[len(edges) // 2] != 0:
-                raise RuntimeError("Central bin edge must be 0")
+            if v in edges_override:
+                abs_edges = np.asarray(edges_override[v], dtype=float)
+            else:
+                # 1 absYVGen for 2 yll bins (negative and positive)
+                edges = reco_edges["yll"]
+                if edges[len(edges) // 2] != 0:
+                    raise RuntimeError("Central bin edge must be 0")
+                abs_edges = np.asarray(edges[len(edges) // 2 :], dtype=float)
             axes.append(
                 hist.axis.Variable(
-                    edges[len(edges) // 2 :],
+                    abs_edges,
                     name="absYVGen",
                     underflow=False,
                     overflow=flow_y,
                 ),
             )
-            selections.append(f"{gen_level}V_absY < {edges[-1]}")
+            selections.append(f"{gen_level}V_absY < {abs_edges[-1]}")
         elif v in ["qVGen"]:
             axes.append(
                 hist.axis.Regular(
                     2, -2.0, 2.0, underflow=False, overflow=False, name="qVGen"
                 )
             )
+        elif v in ["massVGen"]:
+            axes.append(hist.axis.Regular(1, 60.0, 120.0, name="massVGen"))
         else:
             raise NotImplementedError(f"Unfolding dilepton axis {v} is not supported.")
 
@@ -536,7 +549,7 @@ axis_passMT = hist.axis.Boolean(name=passMTName)
 # axes with only a few bins for beyond simple ABCD methods
 axis_isoCat = hist.axis.Variable([0, 4, 8], name="iso", underflow=False, overflow=True)
 axis_relIsoCat = hist.axis.Variable(
-    [0, 0.15, 0.3], name="relIso", underflow=False, overflow=True
+    [0, 0.15, 0.3, np.inf], name="relIso", underflow=False, overflow=False
 )
 
 
@@ -578,6 +591,8 @@ def get_binning_fakes_mt(mt_cut=40, high_mt_bins=False, fine_mt_binning=False):
         edges = np.append(
             edges, np.linspace(mt_cut + step, end, int((end - mt_cut) / step))
         )
+    # last bin captures everything above the highest finite edge (no overflow needed)
+    edges = np.append(edges, np.inf)
     return edges
 
 
@@ -586,6 +601,8 @@ def get_binning_fakes_relIso(high_iso_bins=False):
     if high_iso_bins:
         # needed for extended 2D method
         edges.append(0.3)
+    # last bin captures everything above the highest finite edge (no overflow needed)
+    edges.append(np.inf)
     return edges
 
 

@@ -204,9 +204,14 @@ def common_parser(analysis_label=""):
         help="Add EW theory corrections without modifying the default theoryCorr list. Will be appended to args.theoryCorr",
     )
     parser.add_argument(
+        "--skipByHelicityCorrection",
+        action="store_true",
+        help="Apply the QCD corrections and uncertainties from MiNNLO event weights, otherwise use by-helicity reweighting",
+    )
+    parser.add_argument(
         "--skipHelicity",
         action="store_true",
-        help="Skip the qcdScaleByHelicity histogram (it can be huge)",
+        help="Skip the qcdScaleByHelicity histogram production (it can be huge)",
     )
     parser.add_argument(
         "--noRecoil", action="store_true", help="Don't apply recoil correction"
@@ -220,6 +225,17 @@ def common_parser(analysis_label=""):
         "--recoilUnc",
         action="store_true",
         help="Run the recoil calibration with uncertainties (slower)",
+    )
+    parser.add_argument(
+        "--recoilRecoProxy",
+        action="store_true",
+        help="In the Z analyses, apply the recoil calibration along the reconstructed dilepton instead of the gen boson proxy (gen non-triggering lepton + reco triggering lepton), which is used by default as for the W",
+    )
+    parser.add_argument(
+        "--recoilModel",
+        type=str,
+        default=None,
+        help="TFLite model of the recoil calibration, instead of the one in wremnants-data for the chosen MET",
     )
     parser.add_argument(
         "--highptscales",
@@ -383,6 +399,19 @@ def common_parser(analysis_label=""):
 
     if for_reco_highPU:
         # additional arguments specific for histmaker of reconstructed objects at high pileup (mw, mz_wlike, and mz_dilepton)
+        if analysis_label in ["w_mass", "z_wlike", "z_dilepton"]:
+            parser.add_argument(
+                "--nanoVersion",
+                type=str,
+                default="v9",
+                choices=samples.nano_versions,
+                help="""Version of the custom NanoAOD: v9 (TrackFitV722_NanoProdv6) or v15
+                (CMSSW_15_0 production NanoV15_vX.Y). For v15 the muon corrections default to the
+                CVH refit without module-level and J/psi corrections, no smearing and no treatment
+                of the CVH refit holes, since these were derived for v9 (the v15 refit has no holes).
+                The pixel multiplicity correction and its uncertainties are v9 only, the v15 track
+                fit fixes the pixel hit multiplicity""",
+            )
         parser.add_argument(
             "--dphiMuonMetCut",
             type=float,
@@ -419,8 +448,13 @@ def common_parser(analysis_label=""):
         )
         parser.add_argument(
             "--muonScaleVariation",
-            choices=["smearingWeightsGaus", "smearingWeightsSplines", "massWeights"],
-            default="smearingWeightsSplines",
+            choices=[
+                "smearingWeightsGaus",
+                "smearingWeightsSplines",
+                "massWeights",
+                "onnxReweight",
+            ],
+            default="onnxReweight",
             help="method to generate nominal muon scale variation histograms",
         )
         parser.add_argument(
@@ -503,6 +537,17 @@ def common_parser(analysis_label=""):
             "--pixelMultiplicityStat",
             action="store_true",
             help="Include (very small) statistical uncertainties for pixel multiplicity variation",
+        )
+        parser.add_argument(
+            "--cvhBadModules",
+            choices=["veto", "sf", "none"],
+            default="sf",
+            help="""Treatment of the CVH refit efficiency holes of the badly aligned modules
+            (see muon_efficiencies_cvh.hpp). 'veto' drops events with a muon crossing
+            one of them, in data and MC alike; 'sf' instead downweights MC by the measured
+            data/MC efficiency ratio, and simulates the dimuon events that leak into the
+            single-muon selection when the second muon's refit fails by letting them
+            through the veto with weight 1 - SF; 'none' does nothing.""",
         )
         parser.add_argument(
             "--vetoRecoPt",
@@ -609,6 +654,22 @@ def common_parser(analysis_label=""):
     commonargs, _ = parser.parse_known_args()
 
     if for_reco_highPU:
+        if getattr(commonargs, "nanoVersion", "v9") == "v15":
+            # The module-level (lbl) corrections, the J/psi massfit, the resolution smearing
+            # and the treatment of the CVH refit holes were all derived on the v9 CVH refit.
+            # The v15 refit has no holes and changed settings, and its corrections are not
+            # derived yet: use the plain CVH refit.
+            parser = set_parser_default(parser, "muonCorrData", "trackfit_only")
+            parser = set_parser_default(parser, "muonCorrMC", "trackfit_only_idealMC")
+            parser = set_parser_default(parser, "noSmearing", True)
+            parser = set_parser_default(parser, "cvhBadModules", "none")
+            # The pixel hit multiplicity of the v9 CVH refit is fixed in the v15 track fit,
+            # so its correction and uncertainties do not apply
+            if commonargs.reweightPixelMultiplicity or commonargs.pixelMultiplicityStat:
+                raise ValueError(
+                    "--reweightPixelMultiplicity and --pixelMultiplicityStat are for the v9 CVH "
+                    "refit, the v15 track fit fixes the pixel hit multiplicity"
+                )
         if commonargs.trackerMuons:
             common_logger.warning(
                 "Using tracker muons, but keep in mind that scale factors are obsolete and not recommended."
@@ -722,6 +783,7 @@ def common_parser(analysis_label=""):
                 "qVGen",
                 "ptVGen",
                 "absYVGen",
+                "massVGen",
                 "helicitySig",
             ],
             help="Generator level variable",
